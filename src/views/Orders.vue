@@ -8,6 +8,7 @@ import {
   markSent,
   money,
   poCsv,
+  perms,
   poTotal,
   receivePo,
   removeLine,
@@ -35,7 +36,7 @@ const groups: Record<Filter, PoStatus[]> = {
 }
 const list = computed(() => state.pos.filter((p) => groups[filter.value].includes(p.status)))
 const count = (f: Filter) => state.pos.filter((p) => groups[f].includes(p.status)).length
-const isManager = computed(() => state.role === 'Operations manager')
+const can = computed(() => perms())
 const tone = (s: PoStatus) =>
   ({ Draft: 'grey', 'Awaiting approval': 'amber', Approved: 'green', Sent: 'blue', Received: 'done', Cancelled: 'grey' })[s]
 
@@ -68,7 +69,7 @@ const when = (iso: string) => new Date(iso).toLocaleString('en-US', { month: 'sh
           Drafts are built from the reorder suggestions, one per supplier. The stockroom adjusts and submits them, a manager approves, and receiving a delivery updates stock automatically.
         </p>
       </div>
-      <button class="btn primary" @click="prepare">Prepare purchase orders</button>
+      <button v-if="can.draftOrders" class="btn primary" @click="prepare">Prepare purchase orders</button>
     </header>
 
     <div class="chips" role="group" aria-label="Filter orders">
@@ -99,7 +100,7 @@ const when = (iso: string) => new Date(iso).toLocaleString('en-US', { month: 'sh
               <th class="num">Qty</th>
               <th class="num">Unit cost</th>
               <th class="num">Line total</th>
-              <th v-if="po.status === 'Draft'"><span class="sr">Remove</span></th>
+              <th v-if="po.status === 'Draft' && can.draftOrders"><span class="sr">Remove</span></th>
             </tr>
           </thead>
           <tbody>
@@ -110,7 +111,7 @@ const when = (iso: string) => new Date(iso).toLocaleString('en-US', { month: 'sh
               </td>
               <td class="num">
                 <input
-                  v-if="po.status === 'Draft'"
+                  v-if="po.status === 'Draft' && can.draftOrders"
                   class="qty"
                   type="number"
                   min="0"
@@ -123,7 +124,7 @@ const when = (iso: string) => new Date(iso).toLocaleString('en-US', { month: 'sh
               </td>
               <td class="num">{{ money(l.unitCost) }}</td>
               <td class="num">{{ money(l.qty * l.unitCost) }}</td>
-              <td v-if="po.status === 'Draft'" class="num">
+              <td v-if="po.status === 'Draft' && can.draftOrders" class="num">
                 <button class="linkbtn" @click="removeLine(po, l.skuId)">Remove</button>
               </td>
             </tr>
@@ -132,7 +133,7 @@ const when = (iso: string) => new Date(iso).toLocaleString('en-US', { month: 'sh
             <tr>
               <td colspan="3">Total</td>
               <td class="num strong">{{ money(poTotal(po)) }}</td>
-              <td v-if="po.status === 'Draft'" />
+              <td v-if="po.status === 'Draft' && can.draftOrders" />
             </tr>
           </tfoot>
         </table>
@@ -143,27 +144,29 @@ const when = (iso: string) => new Date(iso).toLocaleString('en-US', { month: 'sh
       </p>
 
       <div class="po-actions">
-        <template v-if="po.status === 'Draft'">
+        <template v-if="po.status === 'Draft' && can.draftOrders">
           <button class="btn primary" :disabled="!po.lines.some((l) => l.qty > 0)" @click="act(submitPo, po, `${po.number} submitted for approval`)">Submit for approval</button>
           <button class="btn" @click="act(cancelPo, po, `${po.number} cancelled`)">Cancel order</button>
         </template>
         <template v-else-if="po.status === 'Awaiting approval'">
-          <template v-if="isManager">
+          <template v-if="can.approveOrders">
             <button class="btn primary" @click="act(approvePo, po, `${po.number} approved`)">Approve</button>
             <button class="btn" @click="backOpen[po.id] = !backOpen[po.id]">Send back</button>
           </template>
-          <p v-else class="muted">Waiting for an operations manager. Switch "Viewing as" in the sidebar to approve it.</p>
+          <p v-else class="muted">Waiting for an operations manager to approve it. Sign in as Priya Shah to try that step.</p>
         </template>
         <template v-else-if="po.status === 'Approved'">
-          <button class="btn primary" @click="act(markSent, po, `${po.number} sent to ${supplierById(po.supplierId).name}`)">Email to supplier</button>
+          <button v-if="can.sendOrders" class="btn primary" @click="act(markSent, po, `${po.number} sent to ${supplierById(po.supplierId).name}`)">Email to supplier</button>
+          <span v-else class="muted">Approved. An operations manager sends it to the supplier.</span>
           <button class="btn" @click="download(`${po.number}.csv`, poCsv(po))">Download CSV</button>
         </template>
         <template v-else-if="po.status === 'Sent'">
-          <button class="btn primary" @click="act(receivePo, po, `${po.number} received, stock updated`)">Mark delivery received</button>
+          <button v-if="can.receiveOrders" class="btn primary" @click="act(receivePo, po, `${po.number} received, stock updated`)">Mark delivery received</button>
           <button class="btn" @click="download(`${po.number}.csv`, poCsv(po))">Download CSV</button>
         </template>
         <template v-else>
           <button class="btn" @click="download(`${po.number}.csv`, poCsv(po))">Download CSV</button>
+          <span v-if="po.status === 'Draft'" class="muted">Draft prepared by the stockroom.</span>
         </template>
       </div>
 
@@ -181,7 +184,7 @@ const when = (iso: string) => new Date(iso).toLocaleString('en-US', { month: 'sh
           <li v-for="(h, i) in po.history" :key="i">
             <time :datetime="h.at">{{ when(h.at) }}</time>
             <span>
-              {{ h.action }} by {{ h.by.toLowerCase() }}<template v-if="h.note">: "{{ h.note }}"</template>
+              {{ h.action }} by {{ h.by }}<template v-if="h.note">: "{{ h.note }}"</template>
             </span>
           </li>
         </ol>

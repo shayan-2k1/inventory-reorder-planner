@@ -1,7 +1,9 @@
 import { reactive, watch } from 'vue'
 import { SKUS, SUPPLIERS, type Sku } from './data'
+import { SqliteStore } from './lib/sqlite'
+import { audit, authSchema, seedUsers, type SeedUser, type User } from './lib/auth'
 
-export type Role = 'Stockroom lead' | 'Operations manager'
+export type Role = 'Stockroom lead' | 'Operations manager' | 'Finance (view only)'
 export type PoStatus = 'Draft' | 'Awaiting approval' | 'Approved' | 'Sent' | 'Received' | 'Cancelled'
 export type StockStatus = 'Stockout risk' | 'Reorder now' | 'OK' | 'Overstock'
 
@@ -12,7 +14,7 @@ export interface PoLine {
 }
 export interface PoEvent {
   at: string
-  by: Role
+  by: string
   action: string
   note?: string
 }
@@ -30,55 +32,218 @@ export interface Settings {
   windowDays: 14 | 28 | 56
 }
 
+/* ---------- roles ---------- */
+
+export interface Permissions {
+  editStock: boolean
+  importCounts: boolean
+  draftOrders: boolean
+  approveOrders: boolean
+  sendOrders: boolean
+  receiveOrders: boolean
+  changeSettings: boolean
+  viewDatabase: boolean
+  reset: boolean
+}
+
+const NONE: Permissions = {
+  editStock: false,
+  importCounts: false,
+  draftOrders: false,
+  approveOrders: false,
+  sendOrders: false,
+  receiveOrders: false,
+  changeSettings: false,
+  viewDatabase: false,
+  reset: false,
+}
+
+export const PERMISSIONS: Record<Role, Permissions> = {
+  'Stockroom lead': { ...NONE, editStock: true, importCounts: true, draftOrders: true, receiveOrders: true },
+  'Operations manager': {
+    editStock: true,
+    importCounts: true,
+    draftOrders: true,
+    approveOrders: true,
+    sendOrders: true,
+    receiveOrders: true,
+    changeSettings: true,
+    viewDatabase: true,
+    reset: true,
+  },
+  'Finance (view only)': NONE,
+}
+
+export const DEMO_PASSWORD = 'demo1234'
+export const DEMO_USERS: (SeedUser & { blurb: string })[] = [
+  { email: 'stockroom@harborpine.example', name: 'Sam Okafor', role: 'Stockroom lead', password: DEMO_PASSWORD, blurb: 'Counts stock, prepares and submits orders, receives deliveries' },
+  { email: 'ops@harborpine.example', name: 'Priya Shah', role: 'Operations manager', password: DEMO_PASSWORD, blurb: 'Approves and sends orders, sets planning rules, sees the database' },
+  { email: 'finance@harborpine.example', name: 'Tom Becker', role: 'Finance (view only)', password: DEMO_PASSWORD, blurb: 'Read-only access to stock, orders and CSV exports' },
+]
+export const TOKEN_KEY = 'restock-session'
+
+/* ---------- database ---------- */
+
+function schema(s: SqliteStore) {
+  authSchema(s)
+  s.db.run(`
+    CREATE TABLE IF NOT EXISTS suppliers (
+      id          TEXT PRIMARY KEY,
+      name        TEXT NOT NULL,
+      min_order   REAL NOT NULL,
+      order_days  TEXT NOT NULL,
+      email       TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS skus (
+      id             TEXT PRIMARY KEY,
+      name           TEXT NOT NULL,
+      category       TEXT NOT NULL,
+      unit           TEXT NOT NULL,
+      supplier_id    TEXT NOT NULL REFERENCES suppliers(id),
+      unit_cost      REAL NOT NULL,
+      case_pack      INTEGER NOT NULL CHECK (case_pack > 0),
+      on_hand        REAL NOT NULL CHECK (on_hand >= 0),
+      on_order       REAL NOT NULL DEFAULT 0,
+      lead_time_days INTEGER NOT NULL CHECK (lead_time_days > 0),
+      usage_json     TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS purchase_orders (
+      id          TEXT PRIMARY KEY,
+      number      TEXT NOT NULL UNIQUE,
+      supplier_id TEXT NOT NULL REFERENCES suppliers(id),
+      status      TEXT NOT NULL,
+      position    INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS po_lines (
+      po_id     TEXT NOT NULL REFERENCES purchase_orders(id) ON DELETE CASCADE,
+      sku_id    TEXT NOT NULL REFERENCES skus(id),
+      qty       REAL NOT NULL,
+      unit_cost REAL NOT NULL,
+      PRIMARY KEY (po_id, sku_id)
+    );
+    CREATE TABLE IF NOT EXISTS po_events (
+      id     INTEGER PRIMARY KEY AUTOINCREMENT,
+      po_id  TEXT NOT NULL REFERENCES purchase_orders(id) ON DELETE CASCADE,
+      at     TEXT NOT NULL,
+      by     TEXT NOT NULL,
+      action TEXT NOT NULL,
+      note   TEXT
+    );
+    CREATE TABLE IF NOT EXISTS settings (
+      key   TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+  `)
+}
+
+export const db = new SqliteStore('restock-db', schema)
+
+export async function seedIfNew(isNew: boolean) {
+  if (!isNew) return
+  await seedUsers(db, DEMO_USERS)
+  db.tx(() => {
+    for (const s of SUPPLIERS) db.db.run('INSERT INTO suppliers VALUES (?, ?, ?, ?, ?)', [s.id, s.name, s.minOrder, s.orderDays, s.email])
+  })
+  saveAll({ skus: SKUS, pos: [], settings: DEFAULT_SETTINGS, nextPo: 1042 })
+}
+
+const DEFAULT_SETTINGS: Settings = { serviceLevel: 95, coverDays: 10, windowDays: 28 }
+
 interface State {
+  user: User | null
   skus: Sku[]
   pos: PurchaseOrder[]
   settings: Settings
-  role: Role
   nextPo: number
-  log: { at: string; text: string }[]
+  log: { at: string; text: string; by: string | null }[]
 }
 
-const KEY = 'restock-demo-v1'
+export const state = reactive<State>({ user: null, skus: [], pos: [], settings: { ...DEFAULT_SETTINGS }, nextPo: 1042, log: [] })
 
-function fresh(): State {
-  return {
-    skus: JSON.parse(JSON.stringify(SKUS)),
-    pos: [],
-    settings: { serviceLevel: 95, coverDays: 10, windowDays: 28 },
-    role: 'Stockroom lead',
-    nextPo: 1042,
-    log: [],
-  }
+export const perms = (): Permissions => PERMISSIONS[(state.user?.role as Role) ?? 'Finance (view only)'] ?? NONE
+
+let loading = false
+
+/** Reads everything from SQLite into the reactive state the screens use. */
+export function loadAll() {
+  loading = true
+  state.skus = db
+    .all<{ id: string; name: string; category: Sku['category']; unit: string; supplier_id: string; unit_cost: number; case_pack: number; on_hand: number; on_order: number; lead_time_days: number; usage_json: string }>(
+      'SELECT * FROM skus ORDER BY rowid',
+    )
+    .map((r) => ({
+      id: r.id,
+      name: r.name,
+      category: r.category,
+      unit: r.unit,
+      supplierId: r.supplier_id,
+      unitCost: r.unit_cost,
+      casePack: r.case_pack,
+      onHand: r.on_hand,
+      onOrder: r.on_order,
+      leadTimeDays: r.lead_time_days,
+      usage: JSON.parse(r.usage_json),
+    }))
+  const lines = db.all<{ po_id: string; sku_id: string; qty: number; unit_cost: number }>('SELECT * FROM po_lines ORDER BY rowid')
+  const events = db.all<{ po_id: string; at: string; by: string; action: string; note: string | null }>('SELECT * FROM po_events ORDER BY id')
+  state.pos = db.all<{ id: string; number: string; supplier_id: string; status: PoStatus }>('SELECT * FROM purchase_orders ORDER BY position').map((p) => ({
+    id: p.id,
+    number: p.number,
+    supplierId: p.supplier_id,
+    status: p.status,
+    lines: lines.filter((l) => l.po_id === p.id).map((l) => ({ skuId: l.sku_id, qty: l.qty, unitCost: l.unit_cost })),
+    history: events.filter((e) => e.po_id === p.id).map((e) => ({ at: e.at, by: e.by, action: e.action, note: e.note ?? undefined })),
+  }))
+  const kv = Object.fromEntries(db.all<{ key: string; value: string }>('SELECT key, value FROM settings').map((r) => [r.key, r.value]))
+  state.settings = kv.settings ? JSON.parse(kv.settings) : { ...DEFAULT_SETTINGS }
+  state.nextPo = kv.nextPo ? Number(kv.nextPo) : 1042
+  state.log = db
+    .all<{ at: string; action: string; detail: string | null; name: string | null }>(
+      "SELECT a.at, a.action, a.detail, u.name FROM audit_log a LEFT JOIN users u ON u.id = a.user_id WHERE a.action NOT IN ('Signed in', 'Signed out', 'Failed sign-in') ORDER BY a.id DESC LIMIT 40",
+    )
+    .map((r) => ({ at: r.at, text: r.detail ? `${r.action}: ${r.detail}` : r.action, by: r.name }))
+  queueMicrotask(() => (loading = false))
 }
 
-function load(): State {
-  try {
-    const raw = localStorage.getItem(KEY)
-    if (raw) return JSON.parse(raw)
-  } catch {
-    /* storage unavailable */
-  }
-  return fresh()
-}
-
-export const state = reactive<State>(load())
-
-watch(
-  state,
-  (s) => {
-    try {
-      localStorage.setItem(KEY, JSON.stringify(s))
-    } catch {
-      /* ignore */
+/** Writes the working state back to SQLite in one transaction. */
+function saveAll(s: Pick<State, 'skus' | 'pos' | 'settings' | 'nextPo'>) {
+  db.tx(() => {
+    db.db.run('DELETE FROM po_events; DELETE FROM po_lines; DELETE FROM purchase_orders;')
+    for (const k of s.skus) {
+      db.db.run(
+        `INSERT INTO skus (id, name, category, unit, supplier_id, unit_cost, case_pack, on_hand, on_order, lead_time_days, usage_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET case_pack = excluded.case_pack, on_hand = excluded.on_hand, on_order = excluded.on_order, lead_time_days = excluded.lead_time_days`,
+        [k.id, k.name, k.category, k.unit, k.supplierId, k.unitCost, k.casePack, k.onHand, k.onOrder, k.leadTimeDays, JSON.stringify(k.usage)],
+      )
     }
+    s.pos.forEach((p, i) => {
+      db.db.run('INSERT INTO purchase_orders (id, number, supplier_id, status, position) VALUES (?, ?, ?, ?, ?)', [p.id, p.number, p.supplierId, p.status, i])
+      for (const l of p.lines) db.db.run('INSERT INTO po_lines (po_id, sku_id, qty, unit_cost) VALUES (?, ?, ?, ?)', [p.id, l.skuId, l.qty, l.unitCost])
+      for (const e of p.history) db.db.run('INSERT INTO po_events (po_id, at, by, action, note) VALUES (?, ?, ?, ?, ?)', [p.id, e.at, e.by, e.action, e.note ?? null])
+    })
+    db.db.run("INSERT INTO settings (key, value) VALUES ('settings', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [JSON.stringify(s.settings)])
+    db.db.run("INSERT INTO settings (key, value) VALUES ('nextPo', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [String(s.nextPo)])
+  })
+}
+
+let saveTimer: number | undefined
+watch(
+  () => [state.skus, state.pos, state.settings, state.nextPo],
+  () => {
+    if (loading || !state.user) return
+    clearTimeout(saveTimer)
+    saveTimer = window.setTimeout(() => saveAll(state), 120)
   },
   { deep: true },
 )
 
-export function resetDemo() {
-  Object.assign(state, fresh())
+export async function resetDemo() {
+  await db.destroy()
+  location.reload()
 }
+
+/* ---------- planning maths ---------- */
 
 const Z: Record<Settings['serviceLevel'], number> = { 90: 1.28, 95: 1.65, 98: 2.05 }
 
@@ -118,19 +283,27 @@ export function plan(sku: Sku, settings: Settings = state.settings): Plan {
   return { avg, sd, leadDemand, safety, rop, position, cover, coverAfter, suggested, status, value: sku.onHand * sku.unitCost }
 }
 
+/* ---------- purchase orders ---------- */
+
 export const OPEN: PoStatus[] = ['Draft', 'Awaiting approval', 'Approved']
 export const poTotal = (po: PurchaseOrder) => po.lines.reduce((a, l) => a + l.qty * l.unitCost, 0)
 
 function stamp(po: PurchaseOrder, action: string, note?: string) {
-  po.history.push({ at: new Date().toISOString(), by: state.role, action, note })
+  po.history.push({ at: new Date().toISOString(), by: state.user ? `${state.user.name} (${state.user.role.toLowerCase()})` : 'system', action, note })
 }
-function addLog(text: string) {
-  state.log.unshift({ at: new Date().toISOString(), text })
+export function addLog(action: string, detail?: string) {
+  audit(db, state.user?.id ?? null, action, detail)
+  state.log.unshift({ at: new Date().toISOString(), text: detail ? `${action}: ${detail}` : action, by: state.user?.name ?? null })
   state.log = state.log.slice(0, 40)
+}
+
+function ensure(p: keyof Permissions) {
+  if (!perms()[p]) throw new Error('Your role is not allowed to do that.')
 }
 
 /** Create or refresh one draft PO per supplier from the current suggestions. Returns how many POs were touched. */
 export function buildDrafts(): number {
+  ensure('draftOrders')
   const covered = new Set(
     state.pos.filter((p) => p.status === 'Awaiting approval' || p.status === 'Approved').flatMap((p) => p.lines.map((l) => l.skuId)),
   )
@@ -153,40 +326,47 @@ export function buildDrafts(): number {
     }
     touched++
   }
-  if (touched) addLog(`${touched} draft purchase ${touched === 1 ? 'order' : 'orders'} prepared`)
+  if (touched) addLog('Prepared purchase orders', `${touched} ${touched === 1 ? 'draft' : 'drafts'}`)
   return touched
 }
 
 export function setLineQty(po: PurchaseOrder, skuId: string, qty: number) {
+  ensure('draftOrders')
   const line = po.lines.find((l) => l.skuId === skuId)
   if (line) line.qty = Math.max(0, Math.round(qty))
 }
 export function removeLine(po: PurchaseOrder, skuId: string) {
+  ensure('draftOrders')
   po.lines = po.lines.filter((l) => l.skuId !== skuId)
 }
 export function submitPo(po: PurchaseOrder) {
+  ensure('draftOrders')
   po.lines = po.lines.filter((l) => l.qty > 0)
   po.status = 'Awaiting approval'
   stamp(po, 'Submitted for approval')
-  addLog(`${po.number} submitted for approval`)
+  addLog('Submitted for approval', po.number)
 }
 export function approvePo(po: PurchaseOrder) {
+  ensure('approveOrders')
   po.status = 'Approved'
   stamp(po, 'Approved')
-  addLog(`${po.number} approved`)
+  addLog('Approved', po.number)
 }
 export function sendBackPo(po: PurchaseOrder, note: string) {
+  ensure('approveOrders')
   po.status = 'Draft'
   stamp(po, 'Sent back for changes', note || undefined)
-  addLog(`${po.number} sent back for changes`)
+  addLog('Sent back for changes', po.number)
 }
 export function markSent(po: PurchaseOrder) {
+  ensure('sendOrders')
   po.status = 'Sent'
   for (const l of po.lines) skuById(l.skuId).onOrder += l.qty
   stamp(po, `Emailed to ${supplierById(po.supplierId).email}`)
-  addLog(`${po.number} sent to ${supplierById(po.supplierId).name}`)
+  addLog('Sent to supplier', `${po.number}, ${supplierById(po.supplierId).name}`)
 }
 export function receivePo(po: PurchaseOrder) {
+  ensure('receiveOrders')
   po.status = 'Received'
   for (const l of po.lines) {
     const s = skuById(l.skuId)
@@ -194,12 +374,13 @@ export function receivePo(po: PurchaseOrder) {
     s.onOrder = Math.max(0, s.onOrder - l.qty)
   }
   stamp(po, 'Delivery received and stock updated')
-  addLog(`${po.number} received`)
+  addLog('Delivery received', po.number)
 }
 export function cancelPo(po: PurchaseOrder) {
+  ensure('draftOrders')
   po.status = 'Cancelled'
   stamp(po, 'Cancelled')
-  addLog(`${po.number} cancelled`)
+  addLog('Cancelled', po.number)
 }
 
 export function poCsv(po: PurchaseOrder): string {
@@ -220,6 +401,8 @@ export function download(name: string, text: string) {
   a.click()
   setTimeout(() => URL.revokeObjectURL(a.href), 1000)
 }
+
+/* ---------- stock count import ---------- */
 
 export interface CountRow {
   line: number
@@ -249,14 +432,34 @@ export function parseCounts(text: string): CountRow[] {
 }
 
 export function applyCounts(rows: CountRow[]): number {
+  ensure('importCounts')
   let n = 0
   for (const r of rows) {
     if (r.error || r.after === undefined) continue
     skuById(r.skuId).onHand = r.after
     n++
   }
-  if (n) addLog(`Stock count imported for ${n} ${n === 1 ? 'item' : 'items'}`)
+  if (n) addLog('Imported a stock count', `${n} ${n === 1 ? 'item' : 'items'}`)
   return n
+}
+
+/* ---------- read-only SQL console for managers ---------- */
+
+export function tableCounts() {
+  return db
+    .all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+    .map((t) => ({ name: t.name, rows: Number(db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM "${t.name}"`)?.n ?? 0) }))
+}
+
+export function readOnlyQuery(sql: string): { columns: string[]; rows: unknown[][] } {
+  ensure('viewDatabase')
+  const q = sql.trim().replace(/;+\s*$/, '')
+  if (!/^(select|with)\b/i.test(q) || q.includes(';') || /\b(insert|update|delete|drop|alter|create|replace|attach|detach|pragma|vacuum|reindex)\b/i.test(q))
+    throw new Error('Only a single read-only SELECT query is allowed here.')
+  if (/\b(sessions|password_hash|salt)\b/i.test(q)) throw new Error('Password hashes and session tokens are not shown in this console.')
+  const res = db.db.exec(q)
+  if (!res.length) return { columns: [], rows: [] }
+  return { columns: res[0].columns, rows: res[0].values.slice(0, 200) }
 }
 
 export const money = (n: number) => n.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: n >= 1000 ? 0 : 2 })

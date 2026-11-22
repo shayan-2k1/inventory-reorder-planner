@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 import { Line } from 'vue-chartjs'
 import { SUPPLIERS } from '../data'
-import { fmt, money, plan, skuById, state, supplierById, type StockStatus } from '../store'
+import { fmt, money, perms, plan, skuById, state, supplierById, type StockStatus } from '../store'
 import CoverBar from '../components/CoverBar.vue'
 
 const statusFilter = ref<StockStatus | 'All'>('All')
@@ -43,7 +43,7 @@ const usageChart = computed(() => {
     data: {
       labels,
       datasets: [
-        { label: 'Used per day', data: u, borderColor: '#2e5e4e', backgroundColor: 'rgba(46,94,78,0.1)', fill: true, pointRadius: 0, tension: 0.25, borderWidth: 2 },
+        { label: 'Used per day', data: u, borderColor: '#4b47b3', backgroundColor: 'rgba(75,71,179,0.1)', fill: true, pointRadius: 0, tension: 0.25, borderWidth: 2 },
         {
           label: `${win}-day average`,
           data: u.map((_, i) => (i >= u.length - win ? Number(openPlan.value!.avg.toFixed(2)) : null)),
@@ -59,7 +59,7 @@ const usageChart = computed(() => {
       maintainAspectRatio: false,
       interaction: { mode: 'index' as const, intersect: false },
       plugins: { legend: { labels: { font, boxWidth: 12 } } },
-      scales: { x: { grid: { display: false }, ticks: { font, maxTicksLimit: 8 } }, y: { grid: { color: '#e4e7e2' }, ticks: { font }, beginAtZero: true } },
+      scales: { x: { grid: { display: false }, ticks: { font, maxTicksLimit: 8 } }, y: { grid: { color: '#e6e5ee' }, ticks: { font }, beginAtZero: true } },
     },
   }
 })
@@ -79,6 +79,7 @@ function num(e: Event) {
     </header>
 
     <section class="settings card" aria-label="Planning settings">
+      <fieldset :disabled="!perms().changeSettings" class="settings-fields">
       <label>
         <span>Service level</span>
         <select v-model.number="state.settings.serviceLevel">
@@ -102,6 +103,8 @@ function num(e: Event) {
           <option :value="56">56 days</option>
         </select>
       </label>
+      </fieldset>
+      <p v-if="!perms().changeSettings" class="hint">Only an operations manager can change planning settings.</p>
     </section>
 
     <div class="toolbar">
@@ -204,7 +207,8 @@ function num(e: Event) {
         </ol>
 
         <h3>Update this item</h3>
-        <div class="edit-grid">
+        <p v-if="!perms().editStock" class="hint">Your role can view this item but not change it.</p>
+        <fieldset class="edit-grid" :disabled="!perms().editStock">
           <label>
             <span>Counted on hand</span>
             <input type="number" min="0" :value="open.onHand" @change="open.onHand = num($event)" />
@@ -217,8 +221,8 @@ function num(e: Event) {
             <span>Case size</span>
             <input type="number" min="1" :value="open.casePack" @change="open.casePack = Math.max(1, num($event))" />
           </label>
-        </div>
-        <p class="hint">Changes recalculate the suggestion straight away.</p>
+        </fieldset>
+        <p v-if="perms().editStock" class="hint">Changes are saved to the database and recalculate the suggestion straight away.</p>
       </aside>
     </div>
   </div>

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, inject } from 'vue'
 import { Bar } from 'vue-chartjs'
-import { buildDrafts, fmt, money, OPEN, plan, poTotal, state, supplierById } from '../store'
+import { buildDrafts, fmt, money, OPEN, perms, plan, poTotal, state, supplierById } from '../store'
 import CoverBar from '../components/CoverBar.vue'
 
 const notify = inject<(m: string) => void>('notify')!
@@ -28,7 +28,7 @@ const font = { family: "'Public Sans', system-ui, sans-serif", size: 12 }
 const catChart = computed(() => ({
   data: {
     labels: byCategory.value.map(([k]) => k),
-    datasets: [{ label: 'Stock value', data: byCategory.value.map(([, v]) => Math.round(v)), backgroundColor: '#2e5e4e', borderRadius: 3, maxBarThickness: 26 }],
+    datasets: [{ label: 'Stock value', data: byCategory.value.map(([, v]) => Math.round(v)), backgroundColor: '#4b47b3', borderRadius: 3, maxBarThickness: 26 }],
   },
   options: {
     indexAxis: 'y' as const,
@@ -36,7 +36,7 @@ const catChart = computed(() => ({
     maintainAspectRatio: false,
     plugins: { legend: { display: false }, tooltip: { callbacks: { label: (c: { raw: unknown }) => money(Number(c.raw)) } } },
     scales: {
-      x: { grid: { color: '#e4e7e2' }, ticks: { font, callback: (v: string | number) => `$${v}` } },
+      x: { grid: { color: '#e6e5ee' }, ticks: { font, callback: (v: string | number) => `$${v}` } },
       y: { grid: { display: false }, ticks: { font } },
     },
   },
@@ -59,7 +59,7 @@ const when = (iso: string) => new Date(iso).toLocaleString('en-US', { month: 'sh
           Reorder points are worked out from the last {{ state.settings.windowDays }} days of usage, each supplier's lead time and a {{ state.settings.serviceLevel }}% service level.
         </p>
       </div>
-      <button class="btn primary" @click="prepare">Prepare purchase orders</button>
+      <button v-if="perms().draftOrders" class="btn primary" @click="prepare">Prepare purchase orders</button>
     </header>
 
     <section class="kpis" aria-label="Summary">
@@ -120,10 +120,10 @@ const when = (iso: string) => new Date(iso).toLocaleString('en-US', { month: 'sh
         </section>
         <section class="card">
           <h2>Recent activity</h2>
-          <p v-if="!state.log.length" class="empty">No activity yet. Prepare purchase orders or import a stock count to get started.</p>
+          <p v-if="!state.log.length" class="empty">No activity yet.</p>
           <ul v-else class="log">
             <li v-for="(l, i) in state.log.slice(0, 6)" :key="i">
-              <span>{{ l.text }}</span>
+              <span>{{ l.text }}<span v-if="l.by" class="by"> by {{ l.by }}</span></span>
               <time :datetime="l.at">{{ when(l.at) }}</time>
             </li>
           </ul>
