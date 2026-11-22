@@ -11,7 +11,8 @@ import Database from './views/Database.vue'
 import Login from './views/Login.vue'
 
 type View = 'overview' | 'stock' | 'orders' | 'import' | 'database'
-const phase = ref<'loading' | 'ready' | 'error'>('loading')
+const phase = ref<'loading' | 'ready' | 'error' | 'insecure'>(window.isSecureContext ? 'loading' : 'insecure')
+const httpsUrl = location.href.replace(/^http:/, 'https:')
 const view = ref<View>('overview')
 const toast = ref<string | null>(null)
 let timer: number | undefined
@@ -24,6 +25,7 @@ provide('notify', notify)
 provide('go', (v: View) => (view.value = v))
 
 onMounted(async () => {
+  if (!window.isSecureContext) return
   try {
     await seedIfNew(await db.open())
     const u = currentUser(db, TOKEN_KEY)
@@ -64,7 +66,13 @@ const nav = computed(() =>
 </script>
 
 <template>
-  <div v-if="phase === 'loading'" class="boot">Opening the database…</div>
+  <div v-if="phase === 'insecure'" class="boot">
+    <p>
+      This demo needs a secure connection, because sign-in uses the browser's encryption features. Open the <a :href="httpsUrl">https version of this page</a>.
+      If that doesn't load yet, the site's security certificate is still being set up; try again in a few minutes.
+    </p>
+  </div>
+  <div v-else-if="phase === 'loading'" class="boot">Opening the database…</div>
   <div v-else-if="phase === 'error'" class="boot">The database couldn't be opened in this browser. Try a current version of Chrome, Edge, Firefox or Safari.</div>
   <Login v-else-if="!state.user" @signed-in="start" />
 
