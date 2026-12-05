@@ -1,6 +1,6 @@
 # Restock: inventory reorder and purchase-order planner
 
-**Live demo:** https://shayan-2k1.github.io/inventory-reorder-planner/
+**Run it locally:** `npm install && npm run dev` (the hosted demo has been taken down).
 
 Many small multi-site businesses still reorder from a spreadsheet and gut feel. Someone walks the stockroom, guesses what's running low, and emails suppliers. Fast movers run out, slow movers pile up, and nobody can say why an order was placed.
 
