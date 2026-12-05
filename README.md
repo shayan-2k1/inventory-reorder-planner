@@ -35,7 +35,7 @@ Sign in with one of the demo accounts on the login screen (password `demo1234`):
 
 ## Tech
 
-Vue 3 (Composition API), TypeScript, Vite, SQLite (sql.js), Web Crypto, Chart.js via vue-chartjs. Deployed to GitHub Pages with GitHub Actions.
+Vue 3 (Composition API), TypeScript, Vite, SQLite (sql.js), Web Crypto, Chart.js via vue-chartjs.
 
 ```bash
 npm install
